@@ -106,12 +106,16 @@ export const processWithSounzAi = asyncHandler(async (req, res) => {
     );
   }
 
+  const voiceId = String(req.body.voiceId || '').trim();
+  const explicitVoiceConvert =
+    req.body.explicitVoiceConvert === 'true' || req.body.explicitVoiceConvert === true;
+
   const job = await ProductionJob.create({
     meeting: meetingId,
     createdBy: req.user._id,
     engine: 'sounz-ai',
     instruction,
-    voiceId: req.body.voiceId || '',
+    voiceId,
     status: 'processing',
   });
 
@@ -122,7 +126,13 @@ export const processWithSounzAi = asyncHandler(async (req, res) => {
       req.file.mimetype
     );
 
-    const processed = await sounzService.processInstruction(audioId, instruction);
+    // When a specific character/actor voiceId is explicitly selected, run deterministic
+    // denoise -> voice_convert -> safe normalize via /process/operations (zero NL parser delay or voice misses)
+    const processed =
+      voiceId && explicitVoiceConvert
+        ? await sounzService.convertAudioVoice(audioId, voiceId, { denoise: true })
+        : await sounzService.processInstruction(audioId, instruction);
+
     const proxyDownloadUrl = `/api/studio/sounz/download/${encodeURIComponent(
       processed.outputFilename
     )}`;
@@ -141,6 +151,7 @@ export const processWithSounzAi = asyncHandler(async (req, res) => {
         job,
         downloadUrl: proxyDownloadUrl,
         operations: processed.operations,
+        voiceId: voiceId || undefined,
       },
     });
   } catch (err) {
@@ -153,6 +164,13 @@ export const processWithSounzAi = asyncHandler(async (req, res) => {
 
 export const downloadSounzAudio = asyncHandler(async (req, res) => {
   const { filename } = req.params;
+  const localBuf = sounzService.getLocalAudioBuffer(filename);
+  if (localBuf) {
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Content-Length', String(localBuf.length));
+    return res.send(localBuf);
+  }
   const upstream = await sounzService.downloadAudioResponse(filename);
   streamUpstreamResponse(upstream, res, 'audio/mpeg', filename);
 });

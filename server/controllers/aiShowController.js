@@ -117,6 +117,7 @@ export const respondAsAiHost = asyncHandler(async (req, res) => {
       speakerName: persona.name,
       aiRole,
       reply: aiResult.reply,
+      sounzVoiceId: persona.sounzVoiceId || 'romantic_hero',
       dspVoicePreset: preset.dspVoicePreset || '',
     });
   }
@@ -185,25 +186,32 @@ export const startRapidFireRound = asyncHandler(async (req, res) => {
 
 export const speakAsAi = asyncHandler(async (req, res) => {
   const { meetingId } = req.params;
-  const { text, sfxCue = '', dspVoicePreset } = req.body;
+  const { text, voiceId, dspVoicePreset } = req.body;
 
   const meeting = await Meeting.findById(meetingId);
   assertMeetingAccess(meeting, req.user);
 
   const preset = getPresetById(meeting.showFormat);
+  const resolvedVoiceId =
+    (typeof voiceId === 'string' && voiceId.trim()) ||
+    meeting.aiPersona?.sounzVoiceId ||
+    preset.sounzVoiceId ||
+    'romantic_hero';
   const resolvedDsp =
     typeof dspVoicePreset === 'string' ? dspVoicePreset : preset.dspVoicePreset || '';
 
   const synthesized = await synthesizeSpeechWithSounz({
     text,
+    voiceId: resolvedVoiceId,
     dspVoicePreset: resolvedDsp,
-    sfxCue,
   });
 
   res.json({
     status: 'success',
     data: {
       engine: 'sounz-ai',
+      voiceId: synthesized.voiceId || resolvedVoiceId,
+      engineUsed: synthesized.engineUsed || `sounz:${resolvedVoiceId}`,
       outputFilename: synthesized.outputFilename,
       downloadUrl: synthesized.proxyDownloadUrl,
     },
