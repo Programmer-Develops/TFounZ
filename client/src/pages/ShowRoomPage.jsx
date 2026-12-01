@@ -50,7 +50,7 @@ import {
   getAiAnalyserNode,
 } from '../utils/soundboard';
 import { setPendingClip } from '../utils/clipStore';
-import { getStudioPrefs, saveStudioPrefs } from '../utils/studioPrefs';
+import { getStudioPrefs, saveStudioPrefs, cleanVoiceLabel } from '../utils/studioPrefs';
 import AiHostStage from '../components/AiHostStage';
 import BroadcastRecorder from '../components/BroadcastRecorder';
 import LiveVoiceDubPanel from '../components/LiveVoiceDubPanel';
@@ -155,7 +155,7 @@ export default function ShowRoomPage() {
   const { code } = useParams();
   const navigate = useNavigate();
   const { user, isAdmin } = useAuth();
-  const { presets, guestPresets } = useStudio();
+  const { presets, guestPresets, voices } = useStudio();
   const { toast } = useToast();
 
   const initialPrefs = getStudioPrefs();
@@ -189,6 +189,7 @@ export default function ShowRoomPage() {
   const [aiSpeaking, setAiSpeaking] = useState(false);
   const [aiVoiceEnabled, setAiVoiceEnabled] = useState(true);
   const [voiceEngine, setVoiceEngine] = useState(initialPrefs.defaultVoiceEngine || 'browser');
+  const [activeAiVoiceId, setActiveAiVoiceId] = useState('romantic_hero');
   const [sounzSynthesizing, setSounzSynthesizing] = useState(false);
   const [emotion, setEmotion] = useState('neutral');
   const [lowerThird, setLowerThird] = useState('LIVE BROADCAST');
@@ -226,6 +227,8 @@ export default function ShowRoomPage() {
   const meetingIdRef = useRef(null);
   const aiVoiceEnabledRef = useRef(aiVoiceEnabled);
   const voiceEngineRef = useRef(voiceEngine);
+  const activeAiVoiceIdRef = useRef(activeAiVoiceId);
+  const speakSeqRef = useRef(0);
 
   // Elapsed studio timer
   useEffect(() => {
@@ -289,6 +292,10 @@ export default function ShowRoomPage() {
     voiceEngineRef.current = voiceEngine;
   }, [voiceEngine]);
 
+  useEffect(() => {
+    activeAiVoiceIdRef.current = activeAiVoiceId;
+  }, [activeAiVoiceId]);
+
   const registerRemoteVideoEl = useCallback((socketId, el) => {
     if (el) remoteVideoMapRef.current.set(socketId, el);
     else remoteVideoMapRef.current.delete(socketId);
@@ -340,23 +347,39 @@ export default function ShowRoomPage() {
   }, []);
 
   const speakAiReply = useCallback(
-    async ({ reply, sfxCue = '', dspVoicePreset = '' }) => {
+    async ({ reply, sounzVoiceId = '', dspVoicePreset = '' }) => {
       if (!reply) return;
+      const mySeq = ++speakSeqRef.current;
+
       if (!aiVoiceEnabledRef.current) {
         setAiSpeaking(true);
-        setTimeout(() => setAiSpeaking(false), 2200);
+        setTimeout(() => {
+          if (speakSeqRef.current === mySeq) setAiSpeaking(false);
+        }, 2200);
         return;
       }
 
       if (voiceEngineRef.current === 'sounz' && meetingIdRef.current) {
+        const chosenVoiceId = activeAiVoiceIdRef.current || sounzVoiceId || 'romantic_hero';
         setSounzSynthesizing(true);
         let blobUrl = '';
         try {
           const res = await apiFetch(`/api/ai-show/${meetingIdRef.current}/speak`, {
             method: 'POST',
-            body: JSON.stringify({ text: reply, sfxCue, dspVoicePreset }),
+            body: JSON.stringify({
+              text: reply,
+              voiceId: chosenVoiceId,
+              dspVoicePreset,
+            }),
           });
+          if (speakSeqRef.current !== mySeq) return;
+
           blobUrl = await apiFetchBlobUrl(res.data.downloadUrl);
+          if (speakSeqRef.current !== mySeq) {
+            if (blobUrl) URL.revokeObjectURL(blobUrl);
+            return;
+          }
+
           setAnalyserNode(getAiAnalyserNode());
           setSounzSynthesizing(false);
           await playAiAudioBlobUrl(blobUrl, {
@@ -367,15 +390,19 @@ export default function ShowRoomPage() {
             },
           });
           return;
-        } catch {
+        } catch (err) {
+          if (speakSeqRef.current !== mySeq) return;
           setSounzSynthesizing(false);
           if (blobUrl) URL.revokeObjectURL(blobUrl);
+          toast(`SounZ AI voice unavailable (${err.message}) — used browser speech`, 'error');
         }
       }
 
-      speakBrowserFallback(reply);
+      if (speakSeqRef.current === mySeq) {
+        speakBrowserFallback(reply);
+      }
     },
-    [speakBrowserFallback]
+    [speakBrowserFallback, toast]
   );
 
   // Rapid-fire timer
@@ -455,6 +482,9 @@ export default function ShowRoomPage() {
         const loadedMeeting = res.data.meeting;
         meetingIdRef.current = loadedMeeting._id;
         setMeeting(loadedMeeting);
+        const initialVoice = loadedMeeting.aiPersona?.sounzVoiceId || 'romantic_hero';
+        setActiveAiVoiceId(initialVoice);
+        activeAiVoiceIdRef.current = initialVoice;
         setMessages(res.data.messages || []);
         setLowerThird(
           `${loadedMeeting.aiPersona?.name || 'AI'} · ${loadedMeeting.title}`.toUpperCase()
@@ -511,13 +541,14 @@ export default function ShowRoomPage() {
           if (payload.rapidFirePoints) {
             setRapidFireScore((s) => s + Number(payload.rapidFirePoints || 0));
           }
-          if (payload.sfxCue && voiceEngineRef.current !== 'sounz') {
+          // Play subtle studio SFX locally (never inject synthetic noise SFX into SounZ speech, and skip harsh buzzer on dialogue)
+          if (payload.sfxCue && payload.sfxCue !== 'buzzer') {
             playStudioSfx(payload.sfxCue);
           }
           if (payload.reply) {
             speakAiReply({
               reply: payload.reply,
-              sfxCue: payload.sfxCue || '',
+              sounzVoiceId: payload.sounzVoiceId || '',
               dspVoicePreset: payload.dspVoicePreset || '',
             });
           }
@@ -1379,6 +1410,45 @@ export default function ShowRoomPage() {
                       <AudioLines size={13} /> SounZ AI
                     </button>
                   </div>
+                </div>
+
+                <div className="field">
+                  <label className="field-label" htmlFor="studio-ai-voice-select">
+                    AI Character Voice (SounZ AI)
+                  </label>
+                  <select
+                    id="studio-ai-voice-select"
+                    className="select"
+                    style={{ height: 34, fontSize: '0.8rem' }}
+                    value={activeAiVoiceId}
+                    onChange={(e) => {
+                      setActiveAiVoiceId(e.target.value);
+                      if (voiceEngine !== 'sounz') setVoiceEngine('sounz');
+                    }}
+                  >
+                    {(voices.human_actor_zero_shot || []).length > 0 && (
+                      <optgroup label="Actors & Hosts (Fast Neural)">
+                        {(voices.human_actor_zero_shot || []).map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {cleanVoiceLabel(v.label)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {(voices.cartoon_anime_rvc || []).length > 0 && (
+                      <optgroup label="Anime & Cartoon Characters (RVC)">
+                        {(voices.cartoon_anime_rvc || []).map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {cleanVoiceLabel(v.label)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {(voices.human_actor_zero_shot || []).length === 0 &&
+                      (voices.cartoon_anime_rvc || []).length === 0 && (
+                        <option value={activeAiVoiceId}>{activeAiVoiceId.replace(/_/g, ' ')}</option>
+                      )}
+                  </select>
                 </div>
 
                 {devices.video.length > 0 && (

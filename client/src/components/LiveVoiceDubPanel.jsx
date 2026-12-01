@@ -2,8 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Mic, Square, AudioLines, Volume2 } from 'lucide-react';
 import { useStudio } from '../context/StudioContext';
 import { apiFetch, apiFetchBlobUrl } from '../utils/api';
-import { blobToWavFile } from '../utils/wavEncoder';
+import { blobToWavResult } from '../utils/wavEncoder';
 import { cleanVoiceLabel } from '../utils/studioPrefs';
+import { stopAiAudioPlayback } from '../utils/soundboard';
 
 export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romantic_hero' }) {
   const { voices } = useStudio();
@@ -17,18 +18,30 @@ export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romanti
   const recorderRef = useRef(null);
   const chunksRef = useRef([]);
 
+  useEffect(() => {
+    if (defaultVoiceId) setVoiceId(defaultVoiceId);
+  }, [defaultVoiceId]);
+
   useEffect(() => () => resultUrl && URL.revokeObjectURL(resultUrl), [resultUrl]);
 
-  const allVoiceOptions = [
-    ...(voices.human_actor_zero_shot || []),
-    ...(voices.cartoon_anime_rvc || []),
-  ];
+  const humanOptions = voices.human_actor_zero_shot || [];
+  const rvcOptions = voices.cartoon_anime_rvc || [];
+  const allVoiceOptions = [...humanOptions, ...rvcOptions];
 
   const startMic = async () => {
     setError('');
     setStatusMsg('');
+    stopAiAudioPlayback();
+    window.speechSynthesis?.cancel();
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       const rec = new MediaRecorder(stream);
       chunksRef.current = [];
       rec.ondataavailable = (e) => {
@@ -56,16 +69,36 @@ export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romanti
 
   const convertWithSounz = async (rawBlob) => {
     setProcessing(true);
-    setStatusMsg('Encoding PCM WAV and sending to SounZ AI...');
+    setStatusMsg('Encoding clean PCM WAV...');
     try {
-      const wavFile = await blobToWavFile(rawBlob, `show_dub_${Date.now()}.wav`);
+      const { file: wavFile, durationSec, peak, rms } = await blobToWavResult(
+        rawBlob,
+        `show_dub_${Date.now()}.wav`
+      );
+
+      if (durationSec < 0.35 || peak < 0.015 || rms < 0.002) {
+        setError('No clear speech detected — hold the mic open for 1–5s and speak clearly.');
+        setStatusMsg('');
+        return;
+      }
+
       const picked = allVoiceOptions.find((v) => v.id === voiceId);
-      const voicePhrase = picked ? picked.id.replace(/_/g, ' ') : voiceId;
+      const voiceLabel = cleanVoiceLabel(picked?.label || voiceId);
+      const isRvc = rvcOptions.some((v) => v.id === voiceId);
+      setStatusMsg(
+        isRvc
+          ? `Running SounZ AI neural RVC (${voiceLabel})...`
+          : `Running SounZ AI zero-shot conversion (${voiceLabel})...`
+      );
 
       const form = new FormData();
       form.append('file', wavFile);
-      form.append('instruction', `Convert my voice to ${voicePhrase} and normalize loudness`);
+      form.append(
+        'instruction',
+        `Denoise and convert my voice to ${voiceId.replace(/_/g, ' ')} and normalize loudness`
+      );
       form.append('voiceId', voiceId);
+      form.append('explicitVoiceConvert', 'true');
       if (meetingId) form.append('meetingId', meetingId);
 
       const res = await apiFetch('/api/studio/sounz/process', {
@@ -75,7 +108,16 @@ export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romanti
 
       const blobUrl = await apiFetchBlobUrl(res.data.downloadUrl);
       setResultUrl(blobUrl);
-      setStatusMsg(`Converted with ${cleanVoiceLabel(picked?.label || voiceId)}.`);
+
+      const vcOp = (res.data.operations || []).find(
+        (op) => (op.operation_type || op.type) === 'voice_convert'
+      );
+      const engineUsed = vcOp?.parameters?.engine_used || vcOp?.params?.engine_used;
+      setStatusMsg(
+        engineUsed
+          ? `Converted to ${voiceLabel} (${engineUsed}).`
+          : `Converted to ${voiceLabel}.`
+      );
     } catch (err) {
       setError(err.message);
       setStatusMsg('');
@@ -98,7 +140,7 @@ export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romanti
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
         <AudioLines size={14} color="var(--accent)" />
-        <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>SounZ AI Character Dub</span>
+        <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>SounZ AI Live Voice Dub</span>
       </div>
 
       <select
@@ -111,11 +153,26 @@ export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romanti
         {allVoiceOptions.length === 0 ? (
           <option value={defaultVoiceId}>{defaultVoiceId.replace(/_/g, ' ')}</option>
         ) : (
-          allVoiceOptions.map((v) => (
-            <option key={v.id} value={v.id}>
-              {cleanVoiceLabel(v.label)}
-            </option>
-          ))
+          <>
+            {humanOptions.length > 0 && (
+              <optgroup label="Actors & Hosts (Zero-Shot)">
+                {humanOptions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {cleanVoiceLabel(v.label)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {rvcOptions.length > 0 && (
+              <optgroup label="Anime & Cartoon Characters (RVC)">
+                {rvcOptions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {cleanVoiceLabel(v.label)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </>
         )}
       </select>
 
@@ -137,7 +194,11 @@ export default function LiveVoiceDubPanel({ meetingId, defaultVoiceId = 'romanti
       {statusMsg && (
         <div style={{ fontSize: '0.76rem', color: 'var(--status-positive)' }}>{statusMsg}</div>
       )}
-      {error && <div className="banner-error" style={{ padding: 8, fontSize: '0.76rem' }}>{error}</div>}
+      {error && (
+        <div className="banner-error" style={{ padding: 8, fontSize: '0.76rem' }}>
+          {error}
+        </div>
+      )}
       {resultUrl && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Volume2 size={14} color="var(--accent)" />

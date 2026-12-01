@@ -19,7 +19,7 @@ import {
 import { useStudio } from '../context/StudioContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch, apiFetchBlobUrl } from '../utils/api';
-import { blobToWavFile } from '../utils/wavEncoder';
+import { blobToWavResult } from '../utils/wavEncoder';
 import { getPendingClip, clearPendingClip } from '../utils/clipStore';
 import { cleanVoiceLabel } from '../utils/studioPrefs';
 import PersonaPortrait from '../components/ui/PersonaPortrait';
@@ -183,7 +183,13 @@ export default function PostProductionPage() {
   const startRecordAudio = async () => {
     setSounzError('');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       const rec = new MediaRecorder(stream);
       micChunksRef.current = [];
       rec.ondataavailable = (e) => {
@@ -192,7 +198,14 @@ export default function PostProductionPage() {
       rec.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const raw = new Blob(micChunksRef.current, { type: rec.mimeType || 'audio/webm' });
-        const wavFile = await blobToWavFile(raw, `studio_mic_${Date.now()}.wav`);
+        const { file: wavFile, durationSec, peak, rms } = await blobToWavResult(
+          raw,
+          `studio_mic_${Date.now()}.wav`
+        );
+        if (durationSec < 0.35 || peak < 0.015 || rms < 0.002) {
+          setSounzError('No clear speech detected — record for 1–5s and speak clearly into your mic.');
+          return;
+        }
         setAudioFile(wavFile);
         setAudioPreviewUrl(URL.createObjectURL(wavFile));
       };
@@ -223,7 +236,13 @@ export default function PostProductionPage() {
       const form = new FormData();
       form.append('file', audioFile);
       form.append('instruction', sounzInstruction);
-      if (selectedVoiceId) form.append('voiceId', selectedVoiceId);
+      if (selectedVoiceId) {
+        form.append('voiceId', selectedVoiceId);
+        // If instruction is the voice conversion preset, use deterministic denoise -> voice_convert -> normalize
+        if (/convert my voice/i.test(sounzInstruction)) {
+          form.append('explicitVoiceConvert', 'true');
+        }
+      }
       if (meetingId) form.append('meetingId', meetingId);
 
       const res = await apiFetch('/api/studio/sounz/process', { method: 'POST', body: form });
@@ -792,11 +811,15 @@ export default function PostProductionPage() {
                 <audio controls src={sounzOutUrl} style={{ width: '100%' }} />
                 {Array.isArray(sounzResult?.operations) && sounzResult.operations.length > 0 && (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {sounzResult.operations.map((op, i) => (
-                      <Badge key={i} tone="positive">
-                        {op.operation_type || op.type}
-                      </Badge>
-                    ))}
+                    {sounzResult.operations.map((op, i) => {
+                      const opName = op.operation_type || op.type;
+                      const engineUsed = op.parameters?.engine_used || op.params?.engine_used;
+                      return (
+                        <Badge key={i} tone="positive">
+                          {engineUsed ? `${opName} · ${engineUsed}` : opName}
+                        </Badge>
+                      );
+                    })}
                   </div>
                 )}
               </div>

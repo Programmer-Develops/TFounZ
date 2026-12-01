@@ -1,5 +1,6 @@
 /**
- * Encode Float32Array PCM samples into a genuine 16-bit mono WAV Blob.
+ * Encode Float32Array PCM samples into a clean 16-bit mono WAV Blob.
+ * Strips DC offset before quantization so laptop mics do not introduce low-frequency buzz/clicks.
  * Required because SounZ AI's /api/v1/upload/audio validates wav/mp3/ogg/flac/m4a
  * and rejects browser MediaRecorder .webm audio containers.
  */
@@ -27,9 +28,14 @@ export function encodeSamplesToWav(samples, sampleRate = 44100) {
   writeString(36, 'data');
   view.setUint32(40, samples.length * 2, true);
 
+  // Compute mean to remove DC offset
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i];
+  const mean = samples.length > 0 ? sum / samples.length : 0;
+
   let offset = 44;
   for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
+    const s = Math.max(-1, Math.min(1, samples[i] - mean));
     view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
     offset += 2;
   }
@@ -37,14 +43,13 @@ export function encodeSamplesToWav(samples, sampleRate = 44100) {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-export async function blobToWavFile(audioBlob, filename = 'recording.wav') {
+export async function blobToWavResult(audioBlob, filename = 'recording.wav') {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const ctx = new AudioCtx();
   try {
     const arrayBuffer = await audioBlob.arrayBuffer();
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+    const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
 
-    // Mix down to mono
     const length = audioBuffer.length;
     const mono = new Float32Array(length);
     const channels = audioBuffer.numberOfChannels;
@@ -55,9 +60,34 @@ export async function blobToWavFile(audioBlob, filename = 'recording.wav') {
       }
     }
 
+    let sum = 0;
+    for (let i = 0; i < length; i++) sum += mono[i];
+    const mean = length > 0 ? sum / length : 0;
+
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < length; i++) {
+      const v = mono[i] - mean;
+      sumSq += v * v;
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+    }
+    const rms = length > 0 ? Math.sqrt(sumSq / length) : 0;
+    const durationSec = audioBuffer.sampleRate > 0 ? length / audioBuffer.sampleRate : 0;
+
     const wavBlob = encodeSamplesToWav(mono, audioBuffer.sampleRate);
-    return new File([wavBlob], filename, { type: 'audio/wav' });
+    return {
+      file: new File([wavBlob], filename, { type: 'audio/wav' }),
+      durationSec,
+      rms,
+      peak,
+    };
   } finally {
     await ctx.close().catch(() => {});
   }
+}
+
+export async function blobToWavFile(audioBlob, filename = 'recording.wav') {
+  const { file } = await blobToWavResult(audioBlob, filename);
+  return file;
 }

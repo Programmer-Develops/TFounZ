@@ -12,6 +12,11 @@ function ensureAudioGraph() {
     sharedAiAnalyser = sharedCtx.createAnalyser();
     sharedAiAnalyser.fftSize = 256;
     sharedAiAnalyser.smoothingTimeConstant = 0.72;
+    // Connect analyser to outputs ONCE (prevents duplicate connections on repeated playbacks)
+    sharedAiAnalyser.connect(sharedCtx.destination);
+    if (sharedBroadcastDest) {
+      sharedAiAnalyser.connect(sharedBroadcastDest);
+    }
   }
   if (sharedCtx.state === 'suspended') {
     sharedCtx.resume().catch(() => {});
@@ -127,7 +132,9 @@ export function playStudioSfx(sfx) {
 export function stopAiAudioPlayback() {
   if (activeAiSource) {
     try {
+      activeAiSource.onended = null;
       activeAiSource.stop();
+      activeAiSource.disconnect();
     } catch {
       // ignore if already stopped
     }
@@ -149,25 +156,30 @@ export async function playAiAudioBlobUrl(blobUrl, { onStart, onEnd } = {}) {
 
   stopAiAudioPlayback();
 
+  if (graph.ctx.state === 'suspended') {
+    await graph.ctx.resume().catch(() => {});
+  }
+
   const res = await fetch(blobUrl);
   const arrayBuf = await res.arrayBuffer();
-  const audioBuffer = await graph.ctx.decodeAudioData(arrayBuf);
+  const audioBuffer = await graph.ctx.decodeAudioData(arrayBuf.slice(0));
 
   const src = graph.ctx.createBufferSource();
   src.buffer = audioBuffer;
   src.connect(graph.analyser);
-  graph.analyser.connect(graph.ctx.destination);
-  if (graph.dest) {
-    graph.analyser.connect(graph.dest);
-  }
 
   activeAiSource = src;
   onStart?.();
   src.onended = () => {
+    try {
+      src.disconnect();
+    } catch {
+      // ignore
+    }
     if (activeAiSource === src) activeAiSource = null;
     onEnd?.();
   };
-  src.start();
+  src.start(0);
 }
 
 /**
