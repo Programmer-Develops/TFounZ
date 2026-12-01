@@ -110,6 +110,8 @@ export const respondAsAiHost = asyncHandler(async (req, res) => {
   if (io) {
     io.to(meeting.code).emit('chat:message', savedAiMsg);
     io.to(meeting.code).emit('ai:reaction', {
+      aiMessageId: savedAiMsg._id,
+      aiMessage: savedAiMsg,
       emotion: aiResult.emotion,
       sfxCue: aiResult.sfxCue,
       lowerThirdText: aiResult.lowerThirdText,

@@ -44,6 +44,7 @@ import { useToast } from '../context/ToastContext';
 import { apiFetch, apiFetchBlobUrl, ensureFreshAccessToken } from '../utils/api';
 import {
   playStudioSfx,
+  preloadStudioSfx,
   SFX_OPTIONS,
   playAiAudioBlobUrl,
   stopAiAudioPlayback,
@@ -229,6 +230,9 @@ export default function ShowRoomPage() {
   const voiceEngineRef = useRef(voiceEngine);
   const activeAiVoiceIdRef = useRef(activeAiVoiceId);
   const speakSeqRef = useRef(0);
+  const pendingAiMsgsRef = useRef(new Map());
+  const activeRevealFlushRef = useRef(null);
+  const activeMsgFlushRef = useRef(null);
 
   // Elapsed studio timer
   useEffect(() => {
@@ -282,9 +286,15 @@ export default function ShowRoomPage() {
   useEffect(() => {
     aiVoiceEnabledRef.current = aiVoiceEnabled;
     if (!aiVoiceEnabled) {
+      speakSeqRef.current += 1;
       window.speechSynthesis?.cancel();
       stopAiAudioPlayback();
       setAiSpeaking(false);
+      setSounzSynthesizing(false);
+      // Reveal any held caption / AI transcript immediately if the user mutes AI audio
+      activeRevealFlushRef.current?.();
+      activeRevealFlushRef.current = null;
+      activeMsgFlushRef.current = null;
     }
   }, [aiVoiceEnabled]);
 
@@ -327,34 +337,80 @@ export default function ShowRoomPage() {
     setMicOn(false);
   }, []);
 
-  const speakBrowserFallback = useCallback((text) => {
-    if (!window.speechSynthesis || !text) {
+  const speakBrowserFallback = useCallback((text, { onStart, onEnd } = {}) => {
+    let started = false;
+    let ended = false;
+    let startFallbackTimer = null;
+
+    const fireStart = () => {
+      if (started) return;
+      started = true;
+      if (startFallbackTimer) {
+        clearTimeout(startFallbackTimer);
+        startFallbackTimer = null;
+      }
       setAiSpeaking(true);
-      setTimeout(() => setAiSpeaking(false), 2400);
+      onStart?.();
+    };
+
+    const fireEnd = () => {
+      if (ended) return;
+      ended = true;
+      if (startFallbackTimer) {
+        clearTimeout(startFallbackTimer);
+        startFallbackTimer = null;
+      }
+      if (!started) fireStart();
+      setAiSpeaking(false);
+      onEnd?.();
+    };
+
+    if (!window.speechSynthesis || !text) {
+      fireStart();
+      setTimeout(fireEnd, 2400);
       return;
     }
+
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       utter.rate = 1.03;
-      utter.onstart = () => setAiSpeaking(true);
-      utter.onend = () => setAiSpeaking(false);
-      utter.onerror = () => setAiSpeaking(false);
+      // Failsafe in case a browser delays or skips onstart
+      startFallbackTimer = setTimeout(fireStart, 350);
+      utter.onstart = fireStart;
+      utter.onend = fireEnd;
+      utter.onerror = fireEnd;
       window.speechSynthesis.speak(utter);
     } catch {
-      setAiSpeaking(false);
+      fireStart();
+      fireEnd();
     }
   }, []);
 
   const speakAiReply = useCallback(
-    async ({ reply, sounzVoiceId = '', dspVoicePreset = '' }) => {
-      if (!reply) return;
+    async ({
+      reply,
+      sounzVoiceId = '',
+      dspVoicePreset = '',
+      onAudioStart,
+      onAudioEnd,
+      onCancel,
+    }) => {
+      if (!reply) {
+        onAudioStart?.();
+        onAudioEnd?.();
+        return;
+      }
       const mySeq = ++speakSeqRef.current;
 
       if (!aiVoiceEnabledRef.current) {
+        onAudioStart?.();
         setAiSpeaking(true);
         setTimeout(() => {
-          if (speakSeqRef.current === mySeq) setAiSpeaking(false);
+          if (speakSeqRef.current === mySeq) {
+            setAiSpeaking(false);
+            onAudioEnd?.();
+          }
         }, 2200);
         return;
       }
@@ -372,26 +428,38 @@ export default function ShowRoomPage() {
               dspVoicePreset,
             }),
           });
-          if (speakSeqRef.current !== mySeq) return;
+          if (speakSeqRef.current !== mySeq) {
+            onCancel?.();
+            return;
+          }
 
           blobUrl = await apiFetchBlobUrl(res.data.downloadUrl);
           if (speakSeqRef.current !== mySeq) {
             if (blobUrl) URL.revokeObjectURL(blobUrl);
+            onCancel?.();
             return;
           }
 
           setAnalyserNode(getAiAnalyserNode());
           setSounzSynthesizing(false);
           await playAiAudioBlobUrl(blobUrl, {
-            onStart: () => setAiSpeaking(true),
+            onStart: () => {
+              setAiSpeaking(true);
+              onAudioStart?.();
+            },
             onEnd: () => {
               setAiSpeaking(false);
               if (blobUrl) URL.revokeObjectURL(blobUrl);
+              onAudioEnd?.();
             },
           });
           return;
         } catch (err) {
-          if (speakSeqRef.current !== mySeq) return;
+          if (speakSeqRef.current !== mySeq) {
+            if (blobUrl) URL.revokeObjectURL(blobUrl);
+            onCancel?.();
+            return;
+          }
           setSounzSynthesizing(false);
           if (blobUrl) URL.revokeObjectURL(blobUrl);
           toast(`SounZ AI voice unavailable (${err.message}) — used browser speech`, 'error');
@@ -399,7 +467,9 @@ export default function ShowRoomPage() {
       }
 
       if (speakSeqRef.current === mySeq) {
-        speakBrowserFallback(reply);
+        speakBrowserFallback(reply, { onStart: onAudioStart, onEnd: onAudioEnd });
+      } else {
+        onCancel?.();
       }
     },
     [speakBrowserFallback, toast]
@@ -420,7 +490,7 @@ export default function ShowRoomPage() {
   // Auto-scroll transcript
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+  }, [messages.length, sounzSynthesizing]);
 
   // Boot studio ONCE per [code, user._id]
   useEffect(() => {
@@ -489,6 +559,8 @@ export default function ShowRoomPage() {
         setLowerThird(
           `${loadedMeeting.aiPersona?.name || 'AI'} · ${loadedMeeting.title}`.toUpperCase()
         );
+        // Preload real studio SFX MP3 buffers into memory for zero-latency soundboard triggers
+        preloadStudioSfx();
 
         if (loadedMeeting.status === 'ended') {
           setRoomError('This show has already ended.');
@@ -531,27 +603,104 @@ export default function ShowRoomPage() {
           setParticipants(list || []);
         });
 
-        socket.on('chat:message', (msg) => {
+        const appendMessageDedup = (msg) => {
+          if (!msg) return;
           setMessages((prev) => (prev.some((m) => m._id === msg._id) ? prev : [...prev, msg]));
+        };
+
+        socket.on('chat:message', (msg) => {
+          const msgId = String(msg?._id || '');
+          const isRapidFireIntro = Boolean(msg?.isRapidFire && msg?.sfxCue === 'drumroll');
+          // Hold regular AI chat bubbles briefly so they reveal in exact sync when AI audio starts
+          if (msg?.senderType === 'ai' && aiVoiceEnabledRef.current && !isRapidFireIntro && msgId) {
+            const existing = pendingAiMsgsRef.current.get(msgId);
+            if (existing?.timerId) clearTimeout(existing.timerId);
+            const timerId = setTimeout(() => {
+              const entry = pendingAiMsgsRef.current.get(msgId);
+              if (entry) {
+                pendingAiMsgsRef.current.delete(msgId);
+                appendMessageDedup(entry.msg);
+              }
+            }, 1800);
+            pendingAiMsgsRef.current.set(msgId, { msg, timerId });
+            return;
+          }
+          appendMessageDedup(msg);
         });
 
         socket.on('ai:reaction', (payload) => {
-          if (payload.emotion) setEmotion(payload.emotion);
-          if (payload.lowerThirdText) setLowerThird(payload.lowerThirdText);
-          if (payload.rapidFirePoints) {
-            setRapidFireScore((s) => s + Number(payload.rapidFirePoints || 0));
+          // If an earlier AI line was still pending audio, flush its chat bubble so transcript order stays intact
+          activeMsgFlushRef.current?.();
+          activeMsgFlushRef.current = null;
+
+          const msgId = String(payload?.aiMessageId || payload?.aiMessage?._id || '');
+          let heldMsg = null;
+          if (msgId && pendingAiMsgsRef.current.has(msgId)) {
+            const entry = pendingAiMsgsRef.current.get(msgId);
+            if (entry?.timerId) clearTimeout(entry.timerId);
+            heldMsg = entry?.msg || null;
+            pendingAiMsgsRef.current.delete(msgId);
           }
-          // Play subtle studio SFX locally (never inject synthetic noise SFX into SounZ speech, and skip harsh buzzer on dialogue)
-          if (payload.sfxCue && payload.sfxCue !== 'buzzer') {
-            playStudioSfx(payload.sfxCue);
+
+          const aiMsgToReveal = payload?.aiMessage || heldMsg || null;
+          let revealed = false;
+          let msgAppended = false;
+          let sfxPlayed = false;
+
+          const flushMessageOnly = () => {
+            if (msgAppended) return;
+            msgAppended = true;
+            if (aiMsgToReveal) appendMessageDedup(aiMsgToReveal);
+          };
+
+          const revealReaction = () => {
+            if (revealed) return;
+            revealed = true;
+            if (activeRevealFlushRef.current === revealReaction) {
+              activeRevealFlushRef.current = null;
+            }
+            if (activeMsgFlushRef.current === flushMessageOnly) {
+              activeMsgFlushRef.current = null;
+            }
+            if (payload.emotion) setEmotion(payload.emotion);
+            if (payload.lowerThirdText) setLowerThird(payload.lowerThirdText);
+            if (payload.rapidFirePoints) {
+              setRapidFireScore((s) => s + Number(payload.rapidFirePoints || 0));
+            }
+            flushMessageOnly();
+          };
+
+          const onSpeechEnd = () => {
+            if (sfxPlayed) return;
+            sfxPlayed = true;
+            // Trigger studio audience reaction SFX right after the AI finishes delivering the line
+            if (payload.sfxCue && payload.sfxCue !== 'buzzer') {
+              playStudioSfx(payload.sfxCue);
+            }
+          };
+
+          activeRevealFlushRef.current = revealReaction;
+          activeMsgFlushRef.current = flushMessageOnly;
+
+          if (!payload.reply) {
+            revealReaction();
+            onSpeechEnd();
+            return;
           }
-          if (payload.reply) {
-            speakAiReply({
-              reply: payload.reply,
-              sounzVoiceId: payload.sounzVoiceId || '',
-              dspVoicePreset: payload.dspVoicePreset || '',
-            });
+
+          if (aiVoiceEnabledRef.current && voiceEngineRef.current === 'sounz') {
+            // Show attentive thinking expression while SounZ Voice prepares audio
+            setEmotion('think');
           }
+
+          speakAiReply({
+            reply: payload.reply,
+            sounzVoiceId: payload.sounzVoiceId || '',
+            dspVoicePreset: payload.dspVoicePreset || '',
+            onAudioStart: revealReaction,
+            onAudioEnd: onSpeechEnd,
+            onCancel: flushMessageOnly,
+          });
         });
 
         socket.on('sfx:play', ({ sfx }) => {
@@ -655,6 +804,12 @@ export default function ShowRoomPage() {
 
     return () => {
       active = false;
+      for (const entry of pendingAiMsgsRef.current.values()) {
+        if (entry?.timerId) clearTimeout(entry.timerId);
+      }
+      pendingAiMsgsRef.current.clear();
+      activeRevealFlushRef.current = null;
+      activeMsgFlushRef.current = null;
       if (socketRef.current) {
         socketRef.current.emit('room:leave');
         socketRef.current.disconnect();
@@ -757,6 +912,7 @@ export default function ShowRoomPage() {
     if (!text || !meeting || askingAi) return;
 
     setAskingAi(true);
+    setEmotion('think');
     setPromptText('');
     try {
       await apiFetch(`/api/ai-show/${meeting._id}/respond`, {
@@ -771,6 +927,7 @@ export default function ShowRoomPage() {
         setRapidFireIdx((i) => (i + 1) % rapidFireQuestions.length);
       }
     } catch (err) {
+      setEmotion('neutral');
       setRoomError(err.message);
     } finally {
       setAskingAi(false);
@@ -1301,6 +1458,24 @@ export default function ShowRoomPage() {
                       </div>
                     </div>
                   ))}
+                  {sounzSynthesizing && (
+                    <div
+                      style={{
+                        padding: '9px 11px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'rgba(201, 169, 110, 0.04)',
+                        border: '1px dashed var(--accent-border)',
+                        fontSize: '0.78rem',
+                        color: 'var(--text-muted)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 7,
+                      }}
+                    >
+                      <AudioLines size={13} color="var(--accent)" />
+                      <span>{meeting.aiPersona?.name || 'AI'} is preparing studio voice...</span>
+                    </div>
+                  )}
                   <div ref={chatEndRef} />
                 </div>
 

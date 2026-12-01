@@ -3,6 +3,27 @@ let sharedBroadcastDest = null;
 let sharedAiAnalyser = null;
 let activeAiSource = null;
 
+const SFX_ASSET_URLS = {
+  applause: '/sfx/applause.mp3',
+  laugh: '/sfx/laugh.mp3',
+  drumroll: '/sfx/drumroll.mp3',
+  rimshot: '/sfx/rimshot.mp3',
+  sip_tea: '/sfx/sip_tea.mp3',
+  buzzer: '/sfx/buzzer.mp3',
+};
+
+const SFX_VOLUME_LEVELS = {
+  applause: 0.65,
+  laugh: 0.68,
+  drumroll: 0.72,
+  rimshot: 0.75,
+  sip_tea: 0.8,
+  buzzer: 0.55,
+};
+
+const sfxBufferCache = new Map();
+const sfxLoadingPromises = new Map();
+
 function ensureAudioGraph() {
   if (!sharedCtx) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -36,7 +57,43 @@ function connectToOutputs(node, graph) {
   }
 }
 
-function playTone(graph, freq, startTime, duration, type = 'triangle', gainVal = 0.14) {
+async function loadSfxBuffer(sfx, graph) {
+  if (sfxBufferCache.has(sfx)) return sfxBufferCache.get(sfx);
+  const url = SFX_ASSET_URLS[sfx];
+  if (!url) return null;
+
+  if (!sfxLoadingPromises.has(sfx)) {
+    const promise = fetch(url)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((arr) => graph.ctx.decodeAudioData(arr.slice(0)))
+      .then((audioBuf) => {
+        sfxBufferCache.set(sfx, audioBuf);
+        return audioBuf;
+      })
+      .catch(() => null)
+      .finally(() => {
+        sfxLoadingPromises.delete(sfx);
+      });
+    sfxLoadingPromises.set(sfx, promise);
+  }
+  return sfxLoadingPromises.get(sfx);
+}
+
+/**
+ * Preloads all real studio SFX MP3 files into Web Audio memory for zero-latency triggering.
+ */
+export function preloadStudioSfx() {
+  const graph = ensureAudioGraph();
+  if (!graph) return;
+  Object.keys(SFX_ASSET_URLS).forEach((id) => {
+    loadSfxBuffer(id, graph).catch(() => {});
+  });
+}
+
+function playFallbackTone(graph, freq, startTime, duration, type = 'triangle', gainVal = 0.14) {
   const osc = graph.ctx.createOscillator();
   const gain = graph.ctx.createGain();
   osc.type = type;
@@ -50,29 +107,20 @@ function playTone(graph, freq, startTime, duration, type = 'triangle', gainVal =
   osc.stop(startTime + duration + 0.02);
 }
 
-function playNoiseBurst(graph, startTime, duration, filterFreq = 1200, gainVal = 0.08) {
-  const { ctx } = graph;
-  const sampleCount = Math.floor(ctx.sampleRate * duration);
-  const buffer = ctx.createBuffer(1, sampleCount, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < sampleCount; i++) {
-    data[i] = Math.random() * 2 - 1;
+function playProceduralFallback(graph, sfx) {
+  const now = graph.ctx.currentTime;
+  switch (sfx) {
+    case 'buzzer':
+      playFallbackTone(graph, 185, now, 0.35, 'sawtooth', 0.12);
+      break;
+    case 'rimshot':
+      playFallbackTone(graph, 160, now, 0.08, 'triangle', 0.18);
+      playFallbackTone(graph, 210, now + 0.13, 0.08, 'triangle', 0.18);
+      break;
+    default:
+      playFallbackTone(graph, 440, now, 0.16, 'sine', 0.1);
+      break;
   }
-  const src = ctx.createBufferSource();
-  src.buffer = buffer;
-
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.setValueAtTime(filterFreq, startTime);
-
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(gainVal, startTime);
-  gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
-
-  src.connect(filter);
-  filter.connect(gain);
-  connectToOutputs(gain, graph);
-  src.start(startTime);
 }
 
 export const SFX_OPTIONS = [
@@ -84,49 +132,41 @@ export const SFX_OPTIONS = [
   { id: 'buzzer', label: 'Buzzer' },
 ];
 
-export function playStudioSfx(sfx) {
+/**
+ * Plays a real recorded studio SFX audio buffer routed through both speakers and
+ * sharedBroadcastDest (so BroadcastRecorder captures every SFX cleanly).
+ */
+export async function playStudioSfx(sfx, { volume } = {}) {
   const graph = ensureAudioGraph();
   if (!graph || !sfx) return;
-  const now = graph.ctx.currentTime;
 
-  switch (sfx) {
-    case 'applause': {
-      for (let i = 0; i < 8; i++) {
-        playNoiseBurst(graph, now + i * 0.09, 0.22, 1600 + (i % 3) * 400, 0.09);
-      }
-      break;
-    }
-    case 'laugh': {
-      [520, 460, 540, 420, 490].forEach((f, idx) => {
-        playTone(graph, f, now + idx * 0.11, 0.09, 'sine', 0.12);
-      });
-      break;
-    }
-    case 'drumroll': {
-      for (let i = 0; i < 10; i++) {
-        playTone(graph, 130 + i * 6, now + i * 0.06, 0.05, 'triangle', 0.11);
-      }
-      break;
-    }
-    case 'rimshot': {
-      playTone(graph, 160, now, 0.08, 'triangle', 0.2);
-      playTone(graph, 210, now + 0.13, 0.08, 'triangle', 0.2);
-      playNoiseBurst(graph, now + 0.26, 0.45, 3200, 0.13);
-      break;
-    }
-    case 'sip_tea': {
-      playNoiseBurst(graph, now, 0.22, 2400, 0.06);
-      playTone(graph, 880, now + 0.26, 0.18, 'sine', 0.09);
-      break;
-    }
-    case 'buzzer': {
-      playTone(graph, 185, now, 0.42, 'sawtooth', 0.15);
-      playTone(graph, 194, now, 0.42, 'sawtooth', 0.12);
-      break;
-    }
-    default:
-      break;
+  if (graph.ctx.state === 'suspended') {
+    await graph.ctx.resume().catch(() => {});
   }
+
+  const audioBuf = await loadSfxBuffer(sfx, graph);
+  if (!audioBuf) {
+    playProceduralFallback(graph, sfx);
+    return;
+  }
+
+  const src = graph.ctx.createBufferSource();
+  src.buffer = audioBuf;
+
+  const gain = graph.ctx.createGain();
+  gain.gain.value = typeof volume === 'number' ? volume : SFX_VOLUME_LEVELS[sfx] ?? 0.7;
+
+  src.connect(gain);
+  connectToOutputs(gain, graph);
+  src.onended = () => {
+    try {
+      src.disconnect();
+      gain.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+  src.start(0);
 }
 
 export function stopAiAudioPlayback() {
@@ -150,6 +190,7 @@ export function stopAiAudioPlayback() {
 export async function playAiAudioBlobUrl(blobUrl, { onStart, onEnd } = {}) {
   const graph = ensureAudioGraph();
   if (!graph) {
+    onStart?.();
     onEnd?.();
     return;
   }
@@ -184,7 +225,7 @@ export async function playAiAudioBlobUrl(blobUrl, { onStart, onEnd } = {}) {
 
 /**
  * Creates a live mixed audio track combining:
- * - SounZ AI speech & Studio Soundboard SFX (sharedBroadcastDest)
+ * - SounZ AI speech & Real Studio Soundboard SFX (sharedBroadcastDest)
  * - Local microphone stream
  * - Connected WebRTC remote guest audio streams
  */

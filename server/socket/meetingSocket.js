@@ -252,7 +252,8 @@ export function attachMeetingSocket(io) {
         .toUpperCase()
         .trim();
       if (!normalizedCode || !sfx) return;
-      io.to(normalizedCode).emit('sfx:play', {
+      // Broadcast only to other studio participants; the triggering client plays locally with zero latency
+      socket.to(normalizedCode).emit('sfx:play', {
         sfx,
         triggeredBy: socket.user.name,
       });
